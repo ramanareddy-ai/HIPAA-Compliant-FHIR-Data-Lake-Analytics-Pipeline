@@ -1,0 +1,9 @@
+output "bronze_bucket_name" { value = aws_s3_bucket.layers["bronze"].bucket }
+output "bronze_bucket_arn"  { value = aws_s3_bucket.layers["bronze"].arn }
+output "silver_bucket_name" { value = aws_s3_bucket.layers["silver"].bucket }
+output "silver_bucket_arn"  { value = aws_s3_bucket.layers["silver"].arn }
+output "gold_bucket_name"   { value = aws_s3_bucket.layers["gold"].bucket }
+output "gold_bucket_arn"    { value = aws_s3_bucket.layers["gold"].arn }
+output "audit_bucket_name"  { value = aws_s3_bucket.layers["audit"].bucket }
+output "audit_bucket_id"    { value = aws_s3_bucket.layers["audit"].id }
+output "audit_bucket_arn"   { value = aws_s3_bucket.layers["audit"].arn }

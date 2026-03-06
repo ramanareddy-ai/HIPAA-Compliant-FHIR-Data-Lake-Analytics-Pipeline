@@ -1,0 +1,13 @@
+aws_region     = "us-east-1"
+environment    = "dev"
+aws_account_id = "123456789012"
+vpc_cidr       = "10.0.0.0/16"
+admin_role_arn = "arn:aws:iam::123456789012:role/DataEngAdmin"
+
+# MSK Kafka
+msk_instance_type = "kafka.t3.small"
+msk_kafka_version = "3.5.1"
+msk_broker_count  = 2
+
+# Redshift Serverless
+redshift_base_capacity = 8

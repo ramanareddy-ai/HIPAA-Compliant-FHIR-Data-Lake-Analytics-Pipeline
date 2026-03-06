@@ -1,0 +1,79 @@
+version: 2
+
+sources:
+  - name: bronze_glue
+    description: "AWS Glue Data Catalog tables over S3 Bronze Iceberg layer"
+    database: "{{ env_var('AWS_ACCOUNT_ID', 'default') }}"
+    schema: "hipaa_bronze_{{ env_var('ENVIRONMENT', 'dev') }}"
+    meta:
+      data_classification: PHI
+      owner: data-engineering
+      access_tier: restricted
+
+    tables:
+      - name: fhir_patient
+        description: "Raw FHIR R4 Patient resources (Kafka → S3 → Glue Catalog)"
+        meta:
+          fhir_resource: Patient
+          source_system: ehr
+          pii_fields: [given_name, family_name, birth_date, ssn, mrn, address, phone, email, insurance_id]
+        columns:
+          - name: envelope_id
+            description: Kafka message envelope UUID
+            tests: [not_null, unique]
+          - name: patient_id
+            description: FHIR Patient.id
+            tests: [not_null]
+          - name: payload_json
+            description: Full FHIR R4 Patient resource JSON
+            tests: [not_null]
+          - name: resource_type
+            description: Should always be 'Patient'
+            tests:
+              - accepted_values:
+                  values: ['Patient']
+          - name: ingested_at
+            description: Timestamp when consumer wrote to S3
+            tests: [not_null]
+
+      - name: fhir_claim
+        description: "Raw FHIR R4 Claim resources from clearinghouse (ICD-10-CM coded)"
+        meta:
+          fhir_resource: Claim
+          source_system: claims_clearinghouse
+          coding_systems: [ICD-10-CM, CPT-4, HCPCS]
+        columns:
+          - name: envelope_id
+            tests: [not_null, unique]
+          - name: claim_id
+            tests: [not_null]
+          - name: patient_id
+            tests: [not_null]
+          - name: resource_type
+            tests:
+              - accepted_values:
+                  values: ['Claim']
+
+      - name: fhir_observation
+        description: "Raw FHIR R4 Observation resources from LIS (LOINC coded)"
+        meta:
+          fhir_resource: Observation
+          source_system: laboratory
+          coding_systems: [LOINC, SNOMED CT]
+        columns:
+          - name: envelope_id
+            tests: [not_null, unique]
+          - name: resource_type
+            tests:
+              - accepted_values:
+                  values: ['Observation']
+
+      - name: fhir_medication_request
+        description: "Raw FHIR R4 MedicationRequest from pharmacy (RxNorm coded)"
+        meta:
+          fhir_resource: MedicationRequest
+          source_system: pharmacy
+          coding_systems: [RxNorm, NDC]
+        columns:
+          - name: envelope_id
+            tests: [not_null, unique]

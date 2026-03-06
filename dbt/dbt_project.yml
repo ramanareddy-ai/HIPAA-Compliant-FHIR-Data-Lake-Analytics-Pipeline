@@ -1,0 +1,58 @@
+name: 'hipaa_fhir_lakehouse'
+version: '1.0.0'
+config-version: 2
+
+profile: 'hipaa_fhir_lakehouse'
+
+model-paths: ["models"]
+seed-paths:  ["seeds"]
+test-paths:  ["tests"]
+macro-paths: ["macros"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+vars:
+  # Data classification
+  phi_fields: ['patient_name', 'date_of_birth', 'ssn', 'mrn', 'address', 'phone', 'email', 'insurance_id']
+  deident_method: 'safe_harbor'   # safe_harbor | expert_determination
+
+  # Retention
+  min_cell_count: 11              # HIPAA small cell suppression
+  phi_retention_years: 7
+
+  # Environment
+  environment: "{{ env_var('ENVIRONMENT', 'dev') }}"
+
+models:
+  hipaa_fhir_lakehouse:
+
+    # Bronze: raw FHIR data from S3 (Glue external tables)
+    bronze:
+      +materialized: view           # views over S3 Iceberg tables via Glue Catalog
+      +schema: bronze
+      +tags: ['bronze', 'phi', 'raw']
+      +meta:
+        data_classification: PHI
+        pii: true
+
+    # Silver: conformed, validated, schema-enforced
+    silver:
+      +materialized: incremental
+      +on_schema_change: append_new_columns
+      +schema: silver
+      +tags: ['silver', 'phi', 'conformed']
+      +meta:
+        data_classification: PHI
+        pii: true
+      +incremental_strategy: merge
+      +unique_key: id
+
+    # Gold: de-identified, analytics-ready
+    gold:
+      +materialized: table
+      +schema: gold
+      +tags: ['gold', 'deidentified', 'analytics']
+      +meta:
+        data_classification: Deidentified
+        pii: false
+      +post-hook: "GRANT SELECT ON {{ this }} TO ROLE analyst_role"

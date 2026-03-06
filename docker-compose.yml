@@ -1,0 +1,271 @@
+---
+# HIPAA-Compliant FHIR Data Lakehouse - Local Development Stack
+# =================================================================
+# Simulates the production AWS environment locally for development.
+#
+# WARNING: This config uses insecure defaults for local dev ONLY.
+# Production uses AWS MSK, MWAA, Redshift Serverless, and KMS.
+#
+# Usage:
+#   docker compose up -d
+#   docker compose --profile airflow up -d    # include Airflow
+#   docker compose --profile monitoring up -d # include Prometheus/Grafana
+
+version: '3.9'
+
+x-airflow-common:
+  &airflow-common
+  image: apache/airflow:2.8.1-python3.11
+  env_file: .env.example
+  environment:
+    &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres-airflow/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg=}
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'false'
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-hipaa-dev-secret-change-me}
+    ENVIRONMENT: dev
+    AWS_DEFAULT_REGION: us-east-1
+    # LocalStack endpoints
+    AWS_ENDPOINT_URL: http://localstack:4566
+    AWS_ACCESS_KEY_ID: test
+    AWS_SECRET_ACCESS_KEY: test
+    S3_BRONZE_BUCKET: hipaa-lakehouse-bronze-dev
+    S3_SILVER_BUCKET: hipaa-lakehouse-silver-dev
+    S3_GOLD_BUCKET: hipaa-lakehouse-gold-dev
+    S3_AUDIT_BUCKET: hipaa-lakehouse-audit-dev
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    POSTGRES_HOST: postgres-dw
+    POSTGRES_PORT: 5432
+    POSTGRES_DB: hipaa_dev
+    POSTGRES_USER: hipaa_admin
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hipaa_dev_password_change_me}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./dbt:/opt/dbt:ro
+    - ./security:/opt/security:ro
+    - airflow-logs:/opt/airflow/logs
+  depends_on:
+    postgres-airflow:
+      condition: service_healthy
+    kafka:
+      condition: service_healthy
+  profiles: [airflow]
+
+services:
+  # ─── Data Warehouse (PostgreSQL as Redshift substitute) ──────────────────────
+  postgres-dw:
+    image: postgres:16-alpine
+    container_name: hipaa-postgres-dw
+    environment:
+      POSTGRES_DB: hipaa_dev
+      POSTGRES_USER: hipaa_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hipaa_dev_password_change_me}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-dw-data:/var/lib/postgresql/data
+      - ./scripts/sql/init_schemas.sql:/docker-entrypoint-initdb.d/01_init_schemas.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hipaa_admin -d hipaa_dev"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Airflow Metadata DB ─────────────────────────────────────────────────────
+  postgres-airflow:
+    image: postgres:16-alpine
+    container_name: hipaa-postgres-airflow
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+    volumes:
+      - postgres-airflow-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    profiles: [airflow]
+
+  # ─── Kafka (Confluent Community) ─────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: hipaa-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-logs:/var/lib/zookeeper/log
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: hipaa-kafka
+    depends_on: [zookeeper]
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_COMPRESSION_TYPE: zstd
+      KAFKA_LOG4J_LOGGERS: "kafka.controller=INFO,kafka.request.logger=WARN"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  # Kafka topic initialization
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: hipaa-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: >
+      bash -c "
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic fhir.patients --partitions 6 --replication-factor 1 &&
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic fhir.claims --partitions 6 --replication-factor 1 &&
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic fhir.observations --partitions 6 --replication-factor 1 &&
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic fhir.medications --partitions 6 --replication-factor 1 &&
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic fhir.patients.dlq --partitions 1 --replication-factor 1 &&
+        kafka-topics --bootstrap-server kafka:9092 --create --if-not-exists --topic fhir.claims.dlq --partitions 1 --replication-factor 1 &&
+        echo 'Kafka topics created successfully'
+      "
+    restart: on-failure
+
+  # Kafka UI (Redpanda Console - lightweight alternative)
+  kafka-ui:
+    image: redpandadata/console:latest
+    container_name: hipaa-kafka-ui
+    depends_on: [kafka]
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_BROKERS: kafka:9092
+
+  # ─── LocalStack (AWS service simulation) ─────────────────────────────────────
+  localstack:
+    image: localstack/localstack:3.3
+    container_name: hipaa-localstack
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: s3,kms,cloudwatch,logs,secretsmanager,glue,iam
+      DEBUG: 0
+      PERSISTENCE: 1
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    volumes:
+      - localstack-data:/var/lib/localstack
+      - ./scripts/localstack_init.sh:/etc/localstack/init/ready.d/init.sh:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  # ─── dbt runner ──────────────────────────────────────────────────────────────
+  dbt:
+    build:
+      context: .
+      dockerfile: Dockerfile.dbt
+    container_name: hipaa-dbt
+    environment:
+      DBT_PROFILES_DIR: /opt/dbt
+      DBT_TARGET: dev
+      POSTGRES_HOST: postgres-dw
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: hipaa_dev
+      POSTGRES_USER: hipaa_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hipaa_dev_password_change_me}
+      ENVIRONMENT: dev
+      MIN_CELL_COUNT: "11"
+    volumes:
+      - ./dbt:/opt/dbt
+    depends_on:
+      postgres-dw:
+        condition: service_healthy
+    command: ["run", "--profiles-dir", "/opt/dbt", "--project-dir", "/opt/dbt"]
+    profiles: [dbt]
+
+  # ─── Airflow services ─────────────────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: hipaa-airflow-webserver
+    command: webserver
+    ports:
+      - "8081:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: hipaa-airflow-scheduler
+    command: scheduler
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: hipaa-airflow-init
+    command: version
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_UPGRADE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-hipaa_admin_change_me}
+
+  # ─── Monitoring ───────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: hipaa-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./docs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    profiles: [monitoring]
+
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: hipaa-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-hipaa_grafana_dev}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./docs/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+    depends_on: [prometheus]
+    profiles: [monitoring]
+
+volumes:
+  postgres-dw-data:
+  postgres-airflow-data:
+  kafka-data:
+  zookeeper-data:
+  zookeeper-logs:
+  localstack-data:
+  airflow-logs:
+  prometheus-data:
+  grafana-data:

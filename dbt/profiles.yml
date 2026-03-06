@@ -1,0 +1,28 @@
+hipaa_fhir_lakehouse:
+  target: "{{ env_var('DBT_TARGET', 'dev') }}"
+
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST', 'localhost') }}"
+      port: 5432
+      user: "{{ env_var('POSTGRES_USER', 'hipaa_admin') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD') }}"
+      dbname: "{{ env_var('POSTGRES_DB', 'hipaa_dev') }}"
+      schema: dbt_dev
+      threads: 4
+      keepalives_idle: 0
+
+    prod:
+      type: redshift
+      host: "{{ env_var('REDSHIFT_HOST') }}"
+      port: 5439
+      user: "{{ env_var('REDSHIFT_USER') }}"
+      password: "{{ env_var('REDSHIFT_PASSWORD') }}"
+      dbname: "{{ env_var('REDSHIFT_DB', 'hipaa_datalake') }}"
+      schema: dbt_prod
+      threads: 8
+      ra3_node: true
+      connect_timeout: 30
+      sslmode: require
+      iam_profile: hipaa-redshift-role
